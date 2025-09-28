@@ -19,6 +19,11 @@ import numpy as np
 import zmq
 from scipy.spatial.transform import Rotation
 
+from real.hand_controller import ArmModbusGateway
+from teleop.image_server.image_client import ImageClient
+
+from multiprocessing import shared_memory
+import threading
 
 @dataclass
 class ArmEndpoint:
@@ -34,9 +39,9 @@ class ImageStream:
     """Descriptor for a JPEG-over-TCP feed published by ``image_send_process``."""
 
     address: str
-    width: int = 640
-    height: int = 480
+    shape: Tuple[int, int, int]  # (height, width, channels)
     topic: Optional[str] = None
+    shm : shared_memory.SharedMemory = None
 
 
 class RealManInterface:
@@ -68,6 +73,10 @@ class RealManInterface:
         Number of times to try reconnecting a dropped arm socket before giving up.
     reconnect_backoff : float
         Seconds to wait between reconnect attempts.
+    enable_hands : bool
+        When ``True`` also drives the In-Spire hands via the Modbus gateway.
+    hand_scale : int
+        Scale factor used when mapping normalized joint targets to Modbus registers.
     """
 
     def __init__(
@@ -85,6 +94,8 @@ class RealManInterface:
         trajectory_connect: int = 0,
         reconnect_attempts: int = 3,
         reconnect_backoff: float = 0.3,
+        enable_hands: bool = False,
+        hand_scale: int = 1000,
     ) -> None:
         self.print_freq = print_freq
         self.command_interval = 1.0 / command_rate_hz if command_rate_hz > 0 else 0.0
@@ -94,6 +105,8 @@ class RealManInterface:
         self.trajectory_connect = max(0, trajectory_connect)
         self.reconnect_attempts = max(0, reconnect_attempts)
         self.reconnect_backoff = max(0.0, reconnect_backoff)
+        self.enable_hands = enable_hands
+        self.hand_scale = max(1, hand_scale)
 
         self._arm_endpoints = {"left": left_arm, "right": right_arm}
         self._clients = {
@@ -101,14 +114,16 @@ class RealManInterface:
             "right": self._connect("right"),
         }
 
-        self._zmq_context = zmq.Context() if (left_stream or right_stream or head_stream) else None
-        self._left_socket = self._open_stream(left_stream)
-        self._right_socket = self._open_stream(right_stream)
-        self._head_socket = self._open_stream(head_stream)
-        self._left_blank = self._create_blank_frame(left_stream)
-        self._right_blank = self._create_blank_frame(right_stream)
-        self._head_blank = self._create_blank_frame(head_stream)
-        self.latest_head_frame = self._head_blank.copy()
+        self._hand_gateways = {
+            "left": self._init_hand_gateway("left"),
+            "right": self._init_hand_gateway("right"),
+        } if enable_hands else {"left": None, "right": None}
+
+        self.img_client = ImageClient(tv_img_shape = head_stream.shape, tv_img_shm_name = head_stream.shm.name,
+                                           server_address=head_stream.address)
+        
+        self.image_receive_thread = threading.Thread(target = self.img_client.receive_process, daemon = True)
+        self.image_receive_thread.start()
 
         self._last_dispatch = 0.0
 
@@ -120,31 +135,19 @@ class RealManInterface:
         left_qpos: np.ndarray,
         right_qpos: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Send commands to RealMan and fetch stereo frames.
-
-        The signature matches ``Sim.step`` so that the outer teleoperation loop stays unchanged.
-        ``head_rmat`` can be used to steer external sensors (e.g. a pan-tilt camera) if desired.
-        """
-
-        start = time.time() if self.print_freq else 0.0
-        self._maybe_throttle(start)
+        loop_start = time.time()
+        self._maybe_throttle(loop_start)
 
         self._dispatch("left", left_pose, left_qpos)
         self._dispatch("right", right_pose, right_qpos)
 
-        left_frame = self._recv_frame(self._left_socket, self._left_blank)
-        right_frame = self._recv_frame(self._right_socket, self._right_blank)
-        self.latest_head_frame = self._recv_frame(self._head_socket, self._head_blank)
-
         if self.print_freq:
-            end = time.time()
-            print("RealMan loop frequency:", 1.0 / max(end - start, 1e-6))
+            loop_end = time.time()
+            print("RealMan loop frequency:", 1.0 / max(loop_end - loop_start, 1e-6))
 
-        return left_frame, right_frame
+        return
 
     def end(self) -> None:
-        """Release network and camera resources."""
-
         for arm, client in self._clients.items():
             if client is not None:
                 try:
@@ -155,12 +158,13 @@ class RealManInterface:
                     client.close()
                 self._clients[arm] = None
 
-        for socket_ in (self._left_socket, self._right_socket, self._head_socket):
-            if socket_ is not None:
-                socket_.close(0)
-
-        if self._zmq_context is not None and not self._zmq_context.closed:
-            self._zmq_context.term()
+        for arm, gateway in self._hand_gateways.items():
+            if gateway is not None:
+                try:
+                    gateway.close_tool_modbus()
+                finally:
+                    gateway.disconnect()
+                self._hand_gateways[arm] = None
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -183,21 +187,45 @@ class RealManInterface:
         sock.connect((endpoint.host, endpoint.port))
         return sock
 
+    def _init_hand_gateway(self, arm: str) -> Optional[ArmModbusGateway]:
+        endpoint = self._arm_endpoints.get(arm)
+        if endpoint is None:
+            return None
+        gateway = ArmModbusGateway(endpoint.host, endpoint.port)
+        if not gateway.connect():
+            print(f"[RealManInterface] Failed to connect {arm} hand Modbus gateway")
+            return None
+        if not gateway.setup_tool_modbus():
+            print(f"[RealManInterface] Failed to setup Modbus mode for {arm} hand")
+            gateway.disconnect()
+            return None
+        if not gateway.apply_default_hand_profile():
+            print(f"[RealManInterface] Warning: failed to apply default profile for {arm} hand")
+        return gateway
+
     def _dispatch(self, arm: str, pose: np.ndarray, qpos: np.ndarray) -> None:
         client = self._clients.get(arm)
-        if client is None:
+        if client is not None:
+            payload = self._build_movej_payload(pose)
+            message = (json.dumps(payload) + "\r\n").encode("utf-8")
+            # try:
+            #     client.sendall(message)
+            # except (OSError, ConnectionError) as exc:
+            #     print(f"[RealManInterface] Failed to send command to {arm} arm: {exc}")
+            #     self._handle_send_failure(arm)
+
+        self._send_hand_command(arm, qpos)
+
+    def _send_hand_command(self, arm: str, qpos: np.ndarray) -> None:
+        gateway = self._hand_gateways.get(arm)
+        if gateway is None or qpos is None:
             return
-
-        payload = self._build_movej_payload(pose)
-        message = (json.dumps(payload) + "\r\n").encode("utf-8")
-
-        try:
-            client.sendall(message)
-        except (OSError, ConnectionError) as exc:
-            print(f"[RealManInterface] Failed to send command to {arm} arm: {exc}")
-            self._handle_send_failure(arm)
-
-        # TODO: Route ``qpos`` to the RealMan dexterous hand controller when available.
+        registers = self._qpos_to_registers(qpos, self.hand_scale)
+        if not registers:
+            return
+        success = gateway.set_joint_angles(registers)
+        if not success:
+            print(f"[RealManInterface] Failed to send hand command for {arm}")
 
     def _handle_send_failure(self, arm: str) -> None:
         client = self._clients.get(arm)
@@ -234,10 +262,8 @@ class RealManInterface:
         try:
             rpy = Rotation.from_quat(quat).as_euler("xyz", degrees=False)
         except ValueError:
-            # Fallback to identity orientation if quaternion invalid
             rpy = np.zeros(3, dtype=float)
 
-        # Encode according to RealMan movej-p spec (meters -> 1e-3 mm units, radians -> milli-radians)
         pose_fields = [
             int(position[0] * 1_000_000),
             int(position[1] * 1_000_000),
@@ -262,7 +288,7 @@ class RealManInterface:
         socket_.connect(stream.address)
         topic = stream.topic or ""
         socket_.setsockopt_string(zmq.SUBSCRIBE, topic)
-        socket_.RCVTIMEO = 50  # milliseconds
+        socket_.RCVTIMEO = 50
         return socket_
 
     @staticmethod
@@ -294,3 +320,15 @@ class RealManInterface:
             print(f"[RealManInterface] Failed to receive image: {exc}")
             return fallback.copy()
         return self._decode_frame(message, fallback)
+
+    @staticmethod
+    def _qpos_to_registers(qpos: np.ndarray, scale: int) -> list[int]:
+        registers: list[int] = []
+        for value in np.asarray(qpos).flatten():
+            try:
+                fv = float(value)
+            except (TypeError, ValueError):
+                fv = 0.0
+            fv_clip = max(0.0, min(1.0, fv))
+            registers.append(int(round(fv_clip * scale)))
+        return registers

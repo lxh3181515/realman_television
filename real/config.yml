@@ -1,0 +1,18 @@
+# Teleoperation connection settings for RealMan integration.
+arms:
+  left: "169.254.128.18:8080"
+  right: "169.254.128.19:8080"
+
+streams:
+  left: null
+  right: null
+  head: "169.254.128.20"
+
+motion:
+  linear_speed: 30
+  blend_radius: 0
+  trajectory_connect: 0
+
+hand:
+  enable: true
+  scale: 1000

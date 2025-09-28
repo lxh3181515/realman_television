@@ -33,8 +33,8 @@ class ArmModbusGateway:
         self.arm_ip = arm_ip
         self.arm_port = arm_port
         self.sock: socket.socket | None = None
-        self.default_speeds = tuple(default_speeds or (300,) * 6)
-        self.default_forces = tuple(default_forces or (200, 200, 400, 600, 800, 500))
+        self.default_speeds = tuple(default_speeds or (800,) * 6)
+        self.default_forces = tuple(default_forces or (600,) * 6)
 
     # ------------------------------------------------------------------
     # Connection helpers
