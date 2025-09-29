@@ -12,7 +12,7 @@ import json
 import socket
 import time
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Mapping, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -88,14 +88,15 @@ class RealManInterface:
         head_stream: Optional[ImageStream] = None,
         *,
         print_freq: bool = False,
-        command_rate_hz: float = 60.0,
-        linear_speed: int = 30,
+        command_rate_hz: float = 50.0,
+        linear_speed: int = 10,
         blend_radius: int = 0,
         trajectory_connect: int = 0,
         reconnect_attempts: int = 3,
         reconnect_backoff: float = 0.3,
         enable_hands: bool = False,
         hand_scale: int = 1000,
+        camera_to_arm_base: Optional[np.ndarray] = None,
     ) -> None:
         self.print_freq = print_freq
         self.command_interval = 1.0 / command_rate_hz if command_rate_hz > 0 else 0.0
@@ -107,12 +108,18 @@ class RealManInterface:
         self.reconnect_backoff = max(0.0, reconnect_backoff)
         self.enable_hands = enable_hands
         self.hand_scale = max(1, hand_scale)
+        self._camera_to_arm: dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._configure_camera_transform(camera_to_arm_base)
 
         self._arm_endpoints = {"left": left_arm, "right": right_arm}
         self._clients = {
             "left": self._connect("left"),
             "right": self._connect("right"),
         }
+        # self._clients = {
+        #     "left": None,
+        #     "right": None,
+        # }
 
         self._hand_gateways = {
             "left": self._init_hand_gateway("left"),
@@ -137,6 +144,12 @@ class RealManInterface:
     ) -> Tuple[np.ndarray, np.ndarray]:
         loop_start = time.time()
         self._maybe_throttle(loop_start)
+
+        if self._camera_to_arm:
+            if "left" in self._camera_to_arm:
+                left_pose = self._transform_camera_pose("left", left_pose)
+            if "right" in self._camera_to_arm:
+                right_pose = self._transform_camera_pose("right", right_pose)
 
         self._dispatch("left", left_pose, left_qpos)
         self._dispatch("right", right_pose, right_qpos)
@@ -169,6 +182,83 @@ class RealManInterface:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _configure_camera_transform(self, transform: Optional[Mapping[str, np.ndarray] | np.ndarray]) -> None:
+        self._camera_to_arm.clear()
+
+        if transform is None:
+            return
+
+        def register(arm: str, value: Optional[np.ndarray]) -> None:
+            if value is None:
+                return
+            parsed = self._parse_camera_transform(value)
+            if parsed is not None:
+                self._camera_to_arm[arm] = parsed
+
+        if isinstance(transform, Mapping):
+            register("left", transform.get("left"))
+            register("right", transform.get("right"))
+        else:
+            register("left", transform)
+            register("right", transform)
+
+    def _transform_camera_pose(self, arm: str, pose: np.ndarray) -> np.ndarray:
+        mapping = self._camera_to_arm.get(arm)
+        if mapping is None:
+            return np.asarray(pose, dtype=float)
+
+        rotation, translation, quat = mapping
+
+        pose_arr = np.asarray(pose, dtype=float)
+        if pose_arr.ndim != 1 or pose_arr.size < 7:
+            return pose_arr.copy()
+
+        result = pose_arr.copy()
+        result[:3] = rotation @ pose_arr[:3] + translation
+
+        new_quat = self._quat_multiply(quat, pose_arr[3:7])
+        norm = np.linalg.norm(new_quat)
+        if norm > 0.0:
+            new_quat /= norm
+        result[3:7] = new_quat
+        return result
+
+    @staticmethod
+    def _parse_camera_transform(value: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        matrix = np.asarray(value, dtype=float)
+
+        if matrix.shape == (4, 4):
+            rotation = matrix[:3, :3]
+            translation = matrix[:3, 3]
+        elif matrix.shape == (7,):
+            rotation = Rotation.from_quat(matrix[3:7]).as_matrix()
+            translation = matrix[:3]
+        else:
+            return None
+
+        rotation_copy = np.array(rotation, dtype=float, copy=True)
+        translation_copy = np.array(translation, dtype=float, copy=True)
+        quat = Rotation.from_matrix(rotation_copy).as_quat()
+
+        return rotation_copy, translation_copy, quat
+
+    @staticmethod
+    def _quat_multiply(q_left: np.ndarray, q_right: np.ndarray) -> np.ndarray:
+        ql = np.asarray(q_left, dtype=float)
+        qr = np.asarray(q_right, dtype=float)
+        if ql.shape[0] != 4 or qr.shape[0] != 4:
+            raise ValueError("quaternion inputs must have length 4")
+
+        x1, y1, z1, w1 = ql
+        x2, y2, z2, w2 = qr
+
+        return np.array([
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        ])
 
     def _maybe_throttle(self, now: float) -> None:
         if self.command_interval <= 0:
@@ -208,11 +298,13 @@ class RealManInterface:
         if client is not None:
             payload = self._build_movej_payload(pose)
             message = (json.dumps(payload) + "\r\n").encode("utf-8")
-            # try:
-            #     client.sendall(message)
-            # except (OSError, ConnectionError) as exc:
-            #     print(f"[RealManInterface] Failed to send command to {arm} arm: {exc}")
-            #     self._handle_send_failure(arm)
+            try:
+                client.sendall(message)
+            except (OSError, ConnectionError) as exc:
+                print(f"[RealManInterface] Failed to send command to {arm} arm: {exc}")
+                self._handle_send_failure(arm)
+
+            # print(f"[RealManInterface] Sending to {arm} arm: {payload}")  # Debug print instead of sending
 
         self._send_hand_command(arm, qpos)
 
@@ -273,13 +365,26 @@ class RealManInterface:
             int(rpy[2] * 1_000),
         ]
 
+        # return {
+        #     "command": "movej_p",
+        #     "pose": pose_fields,
+        #     "v": self.linear_speed,
+        #     "r": self.blend_radius,
+        #     "trajectory_connect": self.trajectory_connect,
+        # }
+
         return {
-            "command": "movej_p",
+            "command": "movep_canfd",
             "pose": pose_fields,
-            "v": self.linear_speed,
-            "r": self.blend_radius,
-            "trajectory_connect": self.trajectory_connect,
+            "follow": False,
+            "trajectory_mode": 1,
+            "radio": 50
         }
+    
+        # return {
+        #     "command": "movep_follow",
+        #     "pose": pose_fields
+        # }
 
     def _open_stream(self, stream: Optional[ImageStream]) -> Optional[zmq.Socket]:
         if stream is None or self._zmq_context is None:

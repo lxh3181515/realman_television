@@ -22,15 +22,27 @@ T2_to_unitree_right_wrist = np.array([[-1, 0, 0, 0],
                                     [0, 0, 1, 0],
                                     [0, 0, 0, 1]])
 
-T_to_realman_left_wrist = np.array([[ 0, -1, 0, 0],
-    [1, 0, 0, 0],
-    [ 0, 0, 1, 0],
+# T_to_realman_left_wrist = np.array([[ 0, -1, 0, 0],
+#     [0, 0, -1, 0],
+#     [ 1, 0, 0, 0],
+#     [ 0, 0, 0, 1]
+# ])
+
+# T_to_realman_right_wrist = np.array([[ 0, -1, 0, 0],
+#     [0, 0, -1, 0],
+#     [ 1, 0, 0, 0],
+#     [ 0, 0, 0, 1]
+# ])
+
+T_to_realman_left_wrist = np.array([[ 1, 0, 0, 0],
+    [0, -1, 0, 0],
+    [ 0, 0, -1, 0],
     [ 0, 0, 0, 1]
 ])
 
-T_to_realman_right_wrist = np.array([[ 0, -1, 0, 0],
-    [1, 0, 0, 0],
-    [ 0, 0, 1, 0],
+T_to_realman_right_wrist = np.array([[ 1, 0, 0, 0],
+    [0, -1, 0, 0],
+    [ 0, 0, -1, 0],
     [ 0, 0, 0, 1]
 ])
 
@@ -44,25 +56,29 @@ T_robot_openxr = np.array([[0, 0, -1, 0],
                            [0, 1, 0, 0],
                            [0, 0, 0, 1]])
 
-
+T_realman_openxr = np.array([[-1, 0, 0, 0],
+                            [0, 0, 1, 0],
+                            [0, 1, 0, 0],
+                            [0, 0, 0, 1]])
 
 const_head_vuer_mat = np.array([[1, 0, 0, 0],
-                                [0, 1, 0, 1.5],
+                                [0, 1, 0, 1.13],
                                 [0, 0, 1, -0.2],
                                 [0, 0, 0, 1]])
 
 
-# For G1 initial position
-const_right_wrist_vuer_mat = np.array([[1, 0, 0, 0.15],
-                                       [0, 1, 0, 1.13],
-                                       [0, 0, 1, -0.3],
+# # For G1 initial position
+const_left_wrist_vuer_mat = np.array([[1.0, 0.0, 0.0, -0.28],
+                                      [0.0, 1.0, 0.0, 1.1],
+                                      [0.0, 0.0, 1.0, -0.65],
+                                      [0, 0, 0, 1]])
+
+# # For G1 initial position
+const_right_wrist_vuer_mat = np.array([[1.0, 0.0, 0.0, 0.28],
+                                       [0.0, 1.0, 0.0, 1.1],
+                                       [0.0, 0.0, 1.0, -0.65],
                                        [0, 0, 0, 1]])
 
-# For G1 initial position
-const_left_wrist_vuer_mat = np.array([[1, 0, 0, -0.15],
-                                      [0, 1, 0, 1.13],
-                                      [0, 0, 1, -0.3],
-                                      [0, 0, 0, 1]])
 
 # legacy
 # const_right_wrist_vuer_mat = np.array([[1, 0, 0, 0.5],

@@ -19,6 +19,7 @@ from teleop import OpenTeleVision, VuerPreprocessor, constants_vuer, TeleVisionW
 tip_indices = constants_vuer.tip_indices
 from dex_retargeting.retargeting_config import RetargetingConfig
 from pytransform3d import rotations
+from scipy.spatial.transform import Rotation as R
 from multiprocessing import Array, Process, shared_memory, Queue, Manager, Event, Semaphore
 
 from real.realman_interface import ArmEndpoint, ImageStream, RealManInterface
@@ -63,12 +64,17 @@ class VuerTeleop:
     def step(self):
         head_rmat, left_wrist_mat, right_wrist_mat, left_hand_mat, right_hand_mat = self.tv_wrapper.get_data()
 
-        left_pose = np.concatenate([left_wrist_mat[:3, 3] + np.array([-0.6, 0, 1.6]),
+        left_pose = np.concatenate([left_wrist_mat[:3, 3],
                                     rotations.quaternion_from_matrix(left_wrist_mat[:3, :3])[[1, 2, 3, 0]]])
-        right_pose = np.concatenate([right_wrist_mat[:3, 3] + np.array([-0.6, 0, 1.6]),
+        right_pose = np.concatenate([right_wrist_mat[:3, 3],
                                      rotations.quaternion_from_matrix(right_wrist_mat[:3, :3])[[1, 2, 3, 0]]])
         
-        if not np.all(right_hand_mat == 0.0) and not np.all(left_hand_mat[4] == np.array([-1.13, 0.3, 0.15])):
+
+        # print(f"left_wrist_mat: {left_wrist_mat}")
+        # print(f"right_wrist_mat: {right_wrist_mat}")
+        
+        
+        if not np.all(left_hand_mat[0] == left_hand_mat[4]) and not np.all(right_hand_mat[0] == right_hand_mat[4]):
             left_qpos = self.left_retargeting.retarget(left_hand_mat[tip_indices])[self.left_retargeting_to_hardware]
             right_qpos = self.right_retargeting.retarget(right_hand_mat[tip_indices])[self.right_retargeting_to_hardware]
 
@@ -141,12 +147,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     settings = load_config(args.config)
 
     teleoperator = VuerTeleop(args.retarget_config)
-    # img_height, img_width = teleoperator.img_height, teleoperator.img_width
 
     arms_cfg = settings.get("arms", {})
     streams_cfg = settings.get("streams", {})
     motion_cfg = settings.get("motion", {})
     hand_cfg = settings.get("hand", {})
+    transform_cfg = settings.get("camera_to_arm_base")
 
     left_endpoint = build_arm_endpoint(arms_cfg.get("left"))
     right_endpoint = build_arm_endpoint(arms_cfg.get("right"))
@@ -162,11 +168,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         # right_stream=right_stream,
         head_stream=head_stream,
         print_freq=args.print_freq,
-        linear_speed=motion_cfg.get("linear_speed", 30),
+        linear_speed=motion_cfg.get("linear_speed", 10),
         blend_radius=motion_cfg.get("blend_radius", 0),
         trajectory_connect=motion_cfg.get("trajectory_connect", 0),
         enable_hands=hand_cfg.get("enable", False),
         hand_scale=hand_cfg.get("scale", 1000),
+        camera_to_arm_base=transform_cfg,
     )
 
     try:
@@ -175,10 +182,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             head_rmat, left_pose, right_pose, left_qpos, right_qpos = teleoperator.step()
             realman.step(head_rmat, left_pose, right_pose, left_qpos, right_qpos)
 
-            current_time = time.time()
-            time_elapsed = current_time - start_time
-            sleep_time = max(0, (1 / 30.0) - time_elapsed) # 30Hz
-            time.sleep(sleep_time)
+            # current_time = time.time()
+            # time_elapsed = current_time - start_time
+            # sleep_time = max(0, (1 / 10.0) - time_elapsed) # 10Hz
+            # time.sleep(sleep_time)
     except KeyboardInterrupt:
         pass
     finally:

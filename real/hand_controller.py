@@ -34,7 +34,7 @@ class ArmModbusGateway:
         self.arm_port = arm_port
         self.sock: socket.socket | None = None
         self.default_speeds = tuple(default_speeds or (800,) * 6)
-        self.default_forces = tuple(default_forces or (600,) * 6)
+        self.default_forces = tuple(default_forces or (800,) * 6)
 
     # ------------------------------------------------------------------
     # Connection helpers
@@ -174,11 +174,19 @@ class ArmModbusGateway:
         if not response_str:
             print("[ArmModbusGateway] empty response from controller")
             return None
+
+        decoder = json.JSONDecoder()
         try:
-            return json.loads(response_str)
+            response_obj, index = decoder.raw_decode(response_str)
         except json.JSONDecodeError:
             print(f"[ArmModbusGateway] invalid JSON: {response_str}")
             return None
+
+        trailing = response_str[index:].strip()
+        if trailing:
+            print(f"[ArmModbusGateway] dropping trailing payload: {trailing}")
+
+        return response_obj
 
 
 # ----------------------------------------------------------------------
