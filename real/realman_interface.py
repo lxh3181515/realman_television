@@ -26,6 +26,7 @@ from teleop.image_server.image_client import ImageClient
 from multiprocessing import shared_memory
 import threading
 
+
 @dataclass
 class ArmEndpoint:
     """Connection information for a single RealMan arm controller."""
@@ -142,6 +143,11 @@ class RealManInterface:
         self._state_recv_buffer: dict[str, bytearray] = {"left": bytearray(), "right": bytearray()}
         self._state_cache: dict[str, np.ndarray] = {}
 
+        self.inti_pose = {
+            "left": None,
+            "right": None,
+        }
+
     def step(
         self,
         head_rmat: np.ndarray,
@@ -153,6 +159,15 @@ class RealManInterface:
         loop_start = time.time()
         self._maybe_throttle(loop_start)
 
+        if self.inti_pose["left"] is None or self.inti_pose["right"] is None:
+            self.inti_pose["left"] = left_pose[:3]
+            self.inti_pose["right"] = right_pose[:3]
+            return
+        
+        # Limit the position change to within 0.5m per step
+        if np.linalg.norm(left_pose[:3] - self.inti_pose["left"]) > 0.3 or np.linalg.norm(right_pose[:3] - self.inti_pose["right"]) > 0.3:
+            return
+
         # if self._camera_to_arm:
         #     if "left" in self._camera_to_arm:
         #         left_pose = self._transform_camera_pose("left", left_pose)
@@ -161,6 +176,11 @@ class RealManInterface:
 
         left_target = self._pose_vector_to_matrix(left_pose)
         right_target = self._pose_vector_to_matrix(right_pose)
+
+        if self.inti_pose["left"] is None or self.inti_pose["right"] is None:
+            self.inti_pose["left"] = left_pose
+            self.inti_pose["right"] = right_pose
+            return
 
         current_joints = self._get_current_joints()
         if current_joints is not None:
@@ -178,8 +198,6 @@ class RealManInterface:
         if self.print_freq:
             loop_end = time.time()
             print("RealMan loop frequency:", 1.0 / max(loop_end - loop_start, 1e-6))
-
-        # print(self._joint_index_map)
 
         return
 
@@ -409,8 +427,8 @@ class RealManInterface:
             "joint": joint_fields,
             "follow": False,
             "expand": 0,
-            "trajectory_mode": 2,
-            "radio": 200
+            "trajectory_mode": 0,
+            "radio": 0
         }
 
     def _build_joint_index_map(self) -> dict[str, list[int]]:
