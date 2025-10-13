@@ -12,7 +12,7 @@ import json
 import socket
 import time
 from dataclasses import dataclass
-from typing import Mapping, Optional, Tuple
+from typing import Any, ClassVar, Mapping, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -20,6 +20,7 @@ import zmq
 from scipy.spatial.transform import Rotation
 
 from real.hand_controller import ArmModbusGateway
+from real.ik_compute import REALMAN_IK
 from teleop.image_server.image_client import ImageClient
 
 from multiprocessing import shared_memory
@@ -79,6 +80,7 @@ class RealManInterface:
         Scale factor used when mapping normalized joint targets to Modbus registers.
     """
 
+
     def __init__(
         self,
         left_arm: Optional[ArmEndpoint] = None,
@@ -108,8 +110,12 @@ class RealManInterface:
         self.reconnect_backoff = max(0.0, reconnect_backoff)
         self.enable_hands = enable_hands
         self.hand_scale = max(1, hand_scale)
-        self._camera_to_arm: dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._camera_to_arm: dict[str, Tuple[np.ndarray, np.ndarray,np.ndarray]] = {}
         self._configure_camera_transform(camera_to_arm_base)
+
+        self._ik_solver = REALMAN_IK()
+        self._joint_index_map = self._build_joint_index_map()
+        self._last_joints = None
 
         self._arm_endpoints = {"left": left_arm, "right": right_arm}
         self._clients = {
@@ -133,6 +139,8 @@ class RealManInterface:
         self.image_receive_thread.start()
 
         self._last_dispatch = 0.0
+        self._state_recv_buffer: dict[str, bytearray] = {"left": bytearray(), "right": bytearray()}
+        self._state_cache: dict[str, np.ndarray] = {}
 
     def step(
         self,
@@ -145,18 +153,33 @@ class RealManInterface:
         loop_start = time.time()
         self._maybe_throttle(loop_start)
 
-        if self._camera_to_arm:
-            if "left" in self._camera_to_arm:
-                left_pose = self._transform_camera_pose("left", left_pose)
-            if "right" in self._camera_to_arm:
-                right_pose = self._transform_camera_pose("right", right_pose)
+        # if self._camera_to_arm:
+        #     if "left" in self._camera_to_arm:
+        #         left_pose = self._transform_camera_pose("left", left_pose)
+        #     if "right" in self._camera_to_arm:
+        #         right_pose = self._transform_camera_pose("right", right_pose)
 
-        self._dispatch("left", left_pose, left_qpos)
-        self._dispatch("right", right_pose, right_qpos)
+        left_target = self._pose_vector_to_matrix(left_pose)
+        right_target = self._pose_vector_to_matrix(right_pose)
+
+        current_joints = self._get_current_joints()
+        if current_joints is not None:
+            self._last_joints = current_joints 
+
+        if self._last_joints is None:
+            return
+        joint_solution = self._solve_joint_angles(left_target, right_target, self._last_joints)
+        if joint_solution is None:
+            return
+
+        self._dispatch("left", self._arm_joint_targets("left", joint_solution), left_qpos)
+        self._dispatch("right", self._arm_joint_targets("right", joint_solution), right_qpos)
 
         if self.print_freq:
             loop_end = time.time()
             print("RealMan loop frequency:", 1.0 / max(loop_end - loop_start, 1e-6))
+
+        # print(self._joint_index_map)
 
         return
 
@@ -293,10 +316,10 @@ class RealManInterface:
             print(f"[RealManInterface] Warning: failed to apply default profile for {arm} hand")
         return gateway
 
-    def _dispatch(self, arm: str, pose: np.ndarray, qpos: np.ndarray) -> None:
+    def _dispatch(self, arm: str, joint_targets: np.ndarray, qpos: np.ndarray) -> None:
         client = self._clients.get(arm)
-        if client is not None:
-            payload = self._build_movej_payload(pose)
+        if client is not None and joint_targets.size:
+            payload = self._build_movej_payload(joint_targets)
             message = (json.dumps(payload) + "\r\n").encode("utf-8")
             try:
                 client.sendall(message)
@@ -344,7 +367,7 @@ class RealManInterface:
             print(f"[RealManInterface] Reconnected {arm} arm after {attempt} attempts")
             break
 
-    def _build_movej_payload(self, pose: np.ndarray) -> dict:
+    def _build_movep_payload(self, pose: np.ndarray) -> dict:
         position = np.asarray(pose[:3], dtype=float)
         if pose.shape[0] >= 7:
             quat = np.asarray(pose[3:7], dtype=float)
@@ -365,14 +388,6 @@ class RealManInterface:
             int(rpy[2] * 1_000),
         ]
 
-        # return {
-        #     "command": "movej_p",
-        #     "pose": pose_fields,
-        #     "v": self.linear_speed,
-        #     "r": self.blend_radius,
-        #     "trajectory_connect": self.trajectory_connect,
-        # }
-
         return {
             "command": "movep_canfd",
             "pose": pose_fields,
@@ -381,10 +396,180 @@ class RealManInterface:
             "radio": 50
         }
     
-        # return {
-        #     "command": "movep_follow",
-        #     "pose": pose_fields
-        # }
+
+    def _build_movej_payload(self, joint_targets: np.ndarray) -> dict:
+        joint_targets = np.asarray(joint_targets, dtype=float)
+        joint_fields = [
+            int(round(np.rad2deg(angle) * 1000.0)) 
+            for angle in joint_targets 
+        ]
+
+        return {
+            "command": "movej_canfd",
+            "joint": joint_fields,
+            "follow": False,
+            "expand": 0,
+            "trajectory_mode": 2,
+            "radio": 200
+        }
+
+    def _build_joint_index_map(self) -> dict[str, list[int]]:
+        if self._ik_solver is None:
+            return {"left": [], "right": []}
+        model = self._ik_solver.reduced_robot.model
+        index_map: dict[str, list[int]] = {"left": [], "right": []}
+        for arm, prefix in (("left", "l"), ("right", "r")):
+            joint_indices: list[int] = []
+            for i in range(1, 7):
+                joint_name = f"{prefix}_joint{i}"
+                try:
+                    joint_id = model.getJointId(joint_name)
+                except KeyError:
+                    continue
+                joint = model.joints[joint_id]
+                joint_indices.extend(range(joint.idx_q, joint.idx_q + joint.nq))
+            index_map[arm] = joint_indices
+        return index_map
+
+    @staticmethod
+    def _pose_vector_to_matrix(pose: np.ndarray) -> np.ndarray:
+        pose_arr = np.asarray(pose, dtype=float)
+        transform = np.eye(4, dtype=float)
+        transform[:3, 3] = pose_arr[:3]
+        rotation = Rotation.from_quat(pose_arr[3:7]).as_matrix()
+        transform[:3, :3] = rotation
+        return transform
+
+    def _get_current_joints(self) -> Optional[np.ndarray]:
+        all_joint_angles = np.ndarray((12,), dtype=float)
+        for arm in ("left", "right"):
+            indices = self._joint_index_map.get(arm, [])
+            joint_angles = self._poll_arm_joint_angles(arm)
+            if joint_angles is None:
+                return None
+            for idx, angle in zip(indices, joint_angles):
+                all_joint_angles[idx] = angle
+        return all_joint_angles 
+
+    def _poll_arm_joint_angles(self, arm: str) -> Optional[np.ndarray]:
+        joint_angles = self._fetch_joint_angles_json(arm)
+        if joint_angles is not None:
+            cached_copy = np.array(joint_angles, copy=True)
+            self._state_cache[arm] = cached_copy
+            return cached_copy
+        else:
+            cached = self._state_cache.get(arm)
+            return cached.copy() if cached is not None else None
+
+    def _fetch_joint_angles_json(self, arm: str) -> Optional[np.ndarray]:
+        client = self._clients.get(arm)
+        if client is None:
+            return None
+
+        message = (json.dumps({ "command": "get_current_arm_state" }) + "\r\n").encode("utf-8")
+        try:
+            client.sendall(message)
+        except OSError as exc:
+            print(f"[RealManInterface] state request send failed: {exc}")
+            return None
+
+        response_text = self._recv_state_message(arm, client)
+        if response_text is None:
+            return None
+
+        joint_angles = self._parse_state_response(response_text)
+        if joint_angles is not None:
+            return joint_angles
+
+        return None
+
+
+    def _recv_state_message(self, arm: str, client: socket.socket, timeout: float = 0.1) -> Optional[str]:
+        buffer = self._state_recv_buffer.get(arm)
+        if buffer is None:
+            buffer = bytearray()
+            self._state_recv_buffer[arm] = buffer
+
+        deadline = time.time() + max(timeout, 0.0)
+
+        while True:
+            newline_idx = buffer.find(b"\n")
+            if newline_idx != -1:
+                line = buffer[:newline_idx]
+                del buffer[: newline_idx + 1]
+                line = line.rstrip(b"\r")
+                if not line:
+                    continue
+                try:
+                    return line.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    print(f"[RealManInterface] state decode failed: {exc}")
+                    return None
+
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                print(f"[RealManInterface] state response timeout")
+                return None
+
+            try:
+                chunk = client.recv(4096)
+            except socket.timeout:
+                print(f"[RealManInterface] state response timeout")
+                return None
+            except OSError as exc:
+                print(f"[RealManInterface] state recv failed: {exc}")
+                return None
+
+            if not chunk:
+                if buffer:
+                    try:
+                        return buffer.decode("utf-8")
+                    except UnicodeDecodeError:
+                        return None
+                return None
+
+            buffer.extend(chunk)
+
+    def _parse_state_response(self, response_text: str) -> Optional[np.ndarray]:
+        response_text = response_text.strip()
+        if not response_text:
+            return None
+
+        try:
+            decoded = json.loads(response_text)
+        except json.JSONDecodeError as exc:
+            print(f"[RealManInterface] state JSON decode failed: {exc}")
+            return None
+        
+        if 'arm_state' not in decoded or 'joint' not in decoded['arm_state']:
+            return None
+        
+        joints = decoded['arm_state']['joint']
+        joints = [np.deg2rad(j / 1000.0) for j in joints]
+
+        return joints
+
+
+    def _solve_joint_angles(self, left_target: np.ndarray, right_target: np.ndarray, current_joints = None) -> Optional[np.ndarray]:
+        if self._ik_solver is None:
+            return None
+        
+        try:
+            solution, _ = self._ik_solver.solve_ik(
+                left_target,
+                right_target,
+                current_lr_arm_motor_q=current_joints,
+            )
+        except Exception as exc:
+            print(f"[RealManInterface] IK solve failed: {exc}")
+            return None
+        return solution
+
+    def _arm_joint_targets(self, arm: str, solution: np.ndarray) -> np.ndarray:
+        indices = self._joint_index_map.get(arm, [])
+        if not indices:
+            return np.zeros(0, dtype=float)
+        return np.asarray([solution[idx] for idx in indices], dtype=float)
 
     def _open_stream(self, stream: Optional[ImageStream]) -> Optional[zmq.Socket]:
         if stream is None or self._zmq_context is None:

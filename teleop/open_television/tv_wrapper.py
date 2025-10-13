@@ -194,19 +194,6 @@ class TeleVisionWrapper:
         #   Rotate 90 degrees counterclockwise about its own z-axis.
         # realman_right_wrist = T_to_realman_right_wrist @ unitree_right_wrist
 
-
-        if left_wrist_flag or right_wrist_flag:
-            # offset
-            realman_left_wrist[1, 3] -= 0.15
-            realman_right_wrist[1, 3] -= 0.15
-
-            # realman_left_wrist[2, 3] -= 0.25    
-            # realman_right_wrist[2, 3] -= 0.25
-
-            # collision avoidance
-            realman_left_wrist[0, 3] += 0.05
-            realman_right_wrist[0, 3] -= 0.05
-
         # 遮挡
         # realman_left_wrist[0, 3] += 0.05
         # realman_right_wrist[0, 3] -= 0.05

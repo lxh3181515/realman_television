@@ -68,15 +68,15 @@ const_head_vuer_mat = np.array([[1, 0, 0, 0],
 
 
 # # For G1 initial position
-const_left_wrist_vuer_mat = np.array([[1.0, 0.0, 0.0, -0.28],
-                                      [0.0, 1.0, 0.0, 1.1],
-                                      [0.0, 0.0, 1.0, -0.65],
+const_left_wrist_vuer_mat = np.array([[1.0, 0.0, 0.0, -0.2],
+                                      [0.0, 1.0, 0.0, 0.83],
+                                      [0.0, 0.0, 1.0, -0.35],
                                       [0, 0, 0, 1]])
 
 # # For G1 initial position
-const_right_wrist_vuer_mat = np.array([[1.0, 0.0, 0.0, 0.28],
-                                       [0.0, 1.0, 0.0, 1.1],
-                                       [0.0, 0.0, 1.0, -0.65],
+const_right_wrist_vuer_mat = np.array([[1.0, 0.0, 0.0, 0.2],
+                                       [0.0, 1.0, 0.0, 0.83],
+                                       [0.0, 0.0, 1.0, -0.35],
                                        [0, 0, 0, 1]])
 
 
