@@ -119,14 +119,14 @@ class RealManInterface:
         self._last_joints = None
 
         self._arm_endpoints = {"left": left_arm, "right": right_arm}
-        self._clients = {
-            "left": self._connect("left"),
-            "right": self._connect("right"),
-        }
         # self._clients = {
-        #     "left": None,
-        #     "right": None,
+        #     "left": self._connect("left"),
+        #     "right": self._connect("right"),
         # }
+        self._clients = {
+            "left": None,
+            "right": None,
+        }
 
         self._hand_gateways = {
             "left": self._init_hand_gateway("left"),
