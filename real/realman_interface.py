@@ -91,7 +91,7 @@ class RealManInterface:
         head_stream: Optional[ImageStream] = None,
         *,
         print_freq: bool = False,
-        command_rate_hz: float = 50.0,
+        command_rate_hz: float = 60.0,
         linear_speed: int = 10,
         blend_radius: int = 0,
         trajectory_connect: int = 0,
@@ -116,17 +116,16 @@ class RealManInterface:
 
         self._ik_solver = REALMAN_IK()
         self._joint_index_map = self._build_joint_index_map()
-        self._last_joints = None
 
         self._arm_endpoints = {"left": left_arm, "right": right_arm}
-        # self._clients = {
-        #     "left": self._connect("left"),
-        #     "right": self._connect("right"),
-        # }
         self._clients = {
-            "left": None,
-            "right": None,
+            "left": self._connect("left"),
+            "right": self._connect("right"),
         }
+        # self._clients = {
+        #     "left": None,
+        #     "right": None,
+        # }
 
         self._hand_gateways = {
             "left": self._init_hand_gateway("left"),
@@ -148,6 +147,8 @@ class RealManInterface:
             "right": None,
         }
 
+        self._last_joints_solution = None
+
     def step(
         self,
         head_rmat: np.ndarray,
@@ -165,7 +166,7 @@ class RealManInterface:
             return
         
         # Limit the position change to within 0.5m per step
-        if np.linalg.norm(left_pose[:3] - self.inti_pose["left"]) > 0.3 or np.linalg.norm(right_pose[:3] - self.inti_pose["right"]) > 0.3:
+        if np.linalg.norm(left_pose[:3] - self.inti_pose["left"]) > 0.25 or np.linalg.norm(right_pose[:3] - self.inti_pose["right"]) > 0.25:
             return
 
         # if self._camera_to_arm:
@@ -182,22 +183,23 @@ class RealManInterface:
             self.inti_pose["right"] = right_pose
             return
 
-        current_joints = self._get_current_joints()
-        if current_joints is not None:
-            self._last_joints = current_joints 
-
-        if self._last_joints is None:
+        if self._last_joints_solution is None:
+            print("Waiting for initial joints...")
+            self._last_joints_solution = self._get_current_joints()
             return
-        joint_solution = self._solve_joint_angles(left_target, right_target, self._last_joints)
+
+        joint_solution = self._solve_joint_angles(left_target, right_target, self._last_joints_solution)
         if joint_solution is None:
             return
 
         self._dispatch("left", self._arm_joint_targets("left", joint_solution), left_qpos)
         self._dispatch("right", self._arm_joint_targets("right", joint_solution), right_qpos)
 
+        self._last_joints_solution = joint_solution
+
         if self.print_freq:
             loop_end = time.time()
-            print("RealMan loop frequency:", 1.0 / max(loop_end - loop_start, 1e-6))
+            print(f"RealMan loop frequency(Hz):{1.0 / max(loop_end - loop_start, 1e-6)}")
 
         return
 

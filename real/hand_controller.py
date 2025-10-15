@@ -122,8 +122,8 @@ class ArmModbusGateway:
             "num": len(values),
             "data": byte_data,
         }
-        response = self._send_and_receive(command)
-        return bool(response and response.get("write_state"))
+        self._send(command)
+        return True
 
     def read_registers(self, reg_name: str, num_regs: int = 6) -> Sequence[int] | None:
         if reg_name not in self.REG_ADDR:
@@ -187,6 +187,22 @@ class ArmModbusGateway:
             print(f"[ArmModbusGateway] dropping trailing payload: {trailing}")
 
         return response_obj
+    
+    def _send(self, command_dict: dict) -> dict | None:
+        if not self.sock:
+            print("[ArmModbusGateway] controller not connected")
+            return None
+        try:
+            payload = json.dumps(command_dict) + "\r\n"
+            self.sock.sendall(payload.encode("utf-8"))
+        except socket.timeout:
+            print("[ArmModbusGateway] controller response timeout")
+            return None
+        except socket.error as exc:
+            print(f"[ArmModbusGateway] socket error: {exc}")
+            return None
+
+        return 
 
 
 # ----------------------------------------------------------------------
